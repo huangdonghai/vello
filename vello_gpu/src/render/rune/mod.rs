@@ -78,6 +78,23 @@ const GPU_PAINT_PLACEHOLDER: GpuEncodedPaint = GpuEncodedPaint::LinearGradient(G
     transform: [0.0; 6],
 });
 
+/// Creates a render pipeline inside Rune's error scopes, so a backend
+/// failure names the pipeline instead of only reaching the uncaptured log.
+fn checked_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    make: impl FnOnce() -> wgpu::RenderPipeline,
+) -> wgpu::RenderPipeline {
+    let (pipeline, errors) = rune_gpu::health::with_error_scopes(device, make);
+    for error in [errors.validation, errors.memory, errors.internal]
+        .into_iter()
+        .flatten()
+    {
+        log::error!("vello-rune pipeline {label}: {error:?}");
+    }
+    pipeline
+}
+
 /// Options for the renderer
 #[derive(Debug)]
 pub struct RenderTargetConfig {
@@ -1218,7 +1235,7 @@ impl Programs {
 
         let create_strip_pipeline =
             |label, format, blend, depth_stencil: Option<wgpu::DepthStencilState>| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                checked_pipeline(device, label, || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&strip_pipeline_layout),
                     vertex: wgpu::VertexState {
@@ -1245,7 +1262,7 @@ impl Programs {
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
                     cache: None,
-                })
+                }))
             };
 
         let depth_stencil = |depth_write_enabled| wgpu::DepthStencilState {
@@ -1295,7 +1312,7 @@ impl Programs {
             ],
         };
         let create_clear_pipeline = |label, format| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            checked_pipeline(device, label, || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&clear_pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -1322,7 +1339,7 @@ impl Programs {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            })
+            }))
         };
         let clear_pipeline =
             create_clear_pipeline("Clear Pipeline", wgpu::TextureFormat::Rgba8Unorm);
@@ -1337,7 +1354,7 @@ impl Programs {
                 immediate_size: 0,
             });
         // TODO: Change the atlas clear pipeline to use the existing layer clear mechanism.
-        let atlas_clear_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let atlas_clear_pipeline = checked_pipeline(device, "Atlas Clear Pipeline", || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Atlas Clear Pipeline"),
             layout: Some(&atlas_clear_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -1365,7 +1382,7 @@ impl Programs {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
-        });
+        }));
 
         let filter_texture_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -1426,7 +1443,7 @@ impl Programs {
                 ],
                 immediate_size: 0,
             });
-        let filter_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let filter_pipeline = checked_pipeline(device, "Filter Pipeline", || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Filter Pipeline"),
             layout: Some(&filter_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -1467,7 +1484,7 @@ impl Programs {
             multisample: wgpu::MultisampleState::default(),
             cache: None,
             multiview_mask: None,
-        });
+        }));
 
         let blend_layer_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1568,7 +1585,7 @@ impl Programs {
              shader_module: &wgpu::ShaderModule,
              layout,
              vertex_state: &wgpu::VertexBufferLayout<'_>| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                checked_pipeline(device, label, || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(layout),
                     vertex: wgpu::VertexState {
@@ -1595,7 +1612,7 @@ impl Programs {
                     multisample: wgpu::MultisampleState::default(),
                     multiview_mask: None,
                     cache: None,
-                })
+                }))
             };
         let blend_pipeline = create_texture_op_pipeline(
             "Blend Pipeline",
