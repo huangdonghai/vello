@@ -9,6 +9,8 @@
 //! - `webgl` contains a WebGL2 backend if the `webgl` feature is active.
 
 pub(crate) mod common;
+#[cfg(feature = "rune")]
+mod rune;
 #[cfg(feature = "webgl")]
 mod webgl;
 #[cfg(feature = "wgpu")]
@@ -31,3 +33,5 @@ pub use webgl::{
 };
 #[cfg(feature = "wgpu")]
 pub use wgpu::{AtlasWriter, RenderTargetConfig, Renderer, TextureBindings};
+#[cfg(feature = "rune")]
+pub use rune::{AtlasWriter, RenderTargetConfig, Renderer, TextureBindings};

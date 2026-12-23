@@ -114,7 +114,7 @@ impl<T> ScratchTexture<T> {
 #[derive(Debug, Default)]
 pub(crate) struct ScratchBuffers {
     /// Clear instances scratch buffer.
-    #[cfg(feature = "wgpu")]
+    #[cfg(any(feature = "wgpu", feature = "rune"))]
     pub(crate) clear_instances: Vec<GpuClearInstance>,
     /// Blend instances scratch buffer.
     pub(crate) blend_instances: Vec<GpuBlendInstance>,
