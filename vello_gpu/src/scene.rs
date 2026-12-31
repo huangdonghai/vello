@@ -6,7 +6,7 @@
 #[cfg(feature = "text")]
 use crate::Resources;
 #[cfg(feature = "text")]
-use crate::text::GlyphRunBuilder;
+use crate::text::{GlyphRunBuilder, PathGlyphRunBuilder};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -628,6 +628,28 @@ impl Scene {
         )
     }
 
+    /// Creates a builder for drawing outline paths as glyphs.
+    ///
+    /// `source_id` identifies the outline source and must remain stable across
+    /// frames so atlas cache entries can be reused.
+    #[cfg(feature = "text")]
+    pub fn path_glyph_run<'a>(
+        &'a mut self,
+        resources: &'a mut Resources,
+        source_id: u64,
+    ) -> PathGlyphRunBuilder<'a> {
+        glifo::PathGlyphRunBuilder::new(
+            source_id,
+            self.transforms().scene_transform(),
+            *self.transforms().paint_transform(),
+            crate::text::GpuGlyphRunBackend {
+                scene: self,
+                resources,
+                atlas_cache_enabled: false,
+            },
+        )
+    }
+
     /// Push a new layer with the given properties.
     ///
     /// # Panics
@@ -1026,6 +1048,41 @@ mod tests {
 
         scene
             .glyph_run(&mut resources, &font)
+            .atlas_cache(true)
+            .fill_glyphs(glyphs.into_iter())
+            .unwrap();
+
+        assert!(resources.glyph_resources.is_some());
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn path_glyph_atlas_resources_are_lazy() {
+        let mut triangle = BezPath::new();
+        triangle.move_to((10.0, 10.0));
+        triangle.line_to((90.0, 50.0));
+        triangle.line_to((10.0, 90.0));
+        triangle.close_path();
+        let path = Arc::new(triangle);
+        let glyphs = [glifo::PathGlyph {
+            id: 7,
+            x: 0.0,
+            y: 0.0,
+            path,
+        }];
+
+        let mut scene = Scene::new(200, 200);
+        let mut resources = Resources::new(vello_common::multi_atlas::AtlasConfig::default());
+
+        scene
+            .path_glyph_run(&mut resources, 42)
+            .fill_glyphs(glyphs.clone().into_iter())
+            .unwrap();
+
+        assert!(resources.glyph_resources.is_none());
+
+        scene
+            .path_glyph_run(&mut resources, 42)
             .atlas_cache(true)
             .fill_glyphs(glyphs.into_iter())
             .unwrap();

@@ -127,7 +127,7 @@ pub use render::{WebGlPendingProbe, WebGlProbeError, WebGlProbeOperation, WebGlP
 pub use resources::Resources;
 pub use scene::{LayersConfig, MemorySettings, RenderSettings, Scene};
 #[cfg(feature = "text")]
-pub use text::{GlyphRunBuilder, GpuGlyphRunBackend};
+pub use text::{GlyphRunBuilder, GpuGlyphRunBackend, PathGlyphRunBuilder};
 pub use util::DimensionConstraints;
 pub use vello_common::reexports::gpu::*;
 

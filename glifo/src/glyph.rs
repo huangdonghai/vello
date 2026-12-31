@@ -17,6 +17,7 @@ use crate::atlas::{GlyphAtlas, ImageCache};
 use crate::color::PremulRgba8;
 use crate::color::palette::css::BLACK;
 use crate::colr::{convert_bounding_box, get_colr_info};
+use crate::interface::GlyphRenderer;
 use crate::kurbo::Point;
 use crate::kurbo::Rect;
 use crate::kurbo::Vec2;
@@ -42,6 +43,9 @@ use skrifa::{FontRef, OutlineGlyphCollection};
 use skrifa::{GlyphId, MetadataProvider};
 use smallvec::SmallVec;
 use vello_common::paint::PaintType;
+
+/// Reserved font index namespacing bare-path glyph caches from real fonts.
+pub(crate) const PATH_FONT_INDEX: u32 = u32::MAX;
 
 /// Positioned glyph.
 #[derive(Copy, Clone, Default, Debug, PartialEq)]
@@ -1098,6 +1102,255 @@ where
     }
 }
 
+/// One outline-based glyph positioned in a [`PathGlyphRun`].
+///
+/// The path is in Y-up glyph space with `units_per_em` units per em. The
+/// glyph's `id` must be unique and stable for the same outline within a
+/// source id.
+#[derive(Clone, Debug)]
+pub struct PathGlyph {
+    /// Caller-defined identifier for this outline within the source.
+    pub id: u32,
+    /// X-offset in run space, relative to the run transform.
+    pub x: f32,
+    /// Y-offset in run space, relative to the run transform.
+    pub y: f32,
+    /// Outline path in Y-up glyph space.
+    pub path: Arc<BezPath>,
+}
+
+/// A sequence of outline paths sharing a source and transform.
+#[derive(Clone, Debug)]
+pub struct PathGlyphRun {
+    source_id: u64,
+    units_per_em: f32,
+    transform: Affine,
+    scene_paint_transform: Affine,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreparedPathGlyphRun {
+    font_info: FontInfo,
+    draw_props: DrawProps,
+    scene_paint_transform: Affine,
+}
+
+/// A builder for configuring and drawing bare-path glyphs.
+#[derive(Debug)]
+#[must_use = "Methods on the builder don't do anything until `fill_glyphs` is called."]
+pub struct PathGlyphRunBuilder<B> {
+    run: PathGlyphRun,
+    backend: B,
+}
+
+impl<B> PathGlyphRunBuilder<B> {
+    /// Creates a new builder for drawing outline paths with a pre-bound backend.
+    ///
+    /// `source_id` identifies the outline source and must be stable across
+    /// frames for cache hits. Path units default to 1000 per em.
+    pub fn new(source_id: u64, transform: Affine, paint_transform: Affine, backend: B) -> Self {
+        Self {
+            run: PathGlyphRun {
+                source_id,
+                units_per_em: 1000.0,
+                transform,
+                scene_paint_transform: transform * paint_transform,
+            },
+            backend,
+        }
+    }
+
+    /// Set the number of path units per em.
+    pub fn units_per_em(mut self, units_per_em: f32) -> Self {
+        self.run.units_per_em = units_per_em;
+        self
+    }
+}
+
+impl<B: PathGlyphBackend> PathGlyphRunBuilder<B> {
+    /// Enable or disable the glyph atlas cache.
+    pub fn atlas_cache(self, enabled: bool) -> Self {
+        Self {
+            run: self.run,
+            backend: self.backend.atlas_cache(enabled),
+        }
+    }
+
+    /// Fill the glyphs using the current settings.
+    pub fn fill_glyphs<Glyphs>(self, glyphs: Glyphs) -> Result<(), GlyphRenderError>
+    where
+        Glyphs: Iterator<Item = PathGlyph> + Clone,
+    {
+        let PathGlyphRunBuilder { run, backend } = self;
+        backend.fill_path_glyphs(run, glyphs)
+    }
+}
+
+/// A backend for bare-path glyph runs.
+pub trait PathGlyphBackend: Sized {
+    /// Enable or disable atlas-backed glyph caching for this run.
+    fn atlas_cache(self, enabled: bool) -> Self;
+
+    /// Fill the supplied outline paths.
+    fn fill_path_glyphs<Glyphs>(
+        self,
+        run: PathGlyphRun,
+        glyphs: Glyphs,
+    ) -> Result<(), GlyphRenderError>
+    where
+        Glyphs: Iterator<Item = PathGlyph> + Clone;
+}
+
+impl PathGlyphRun {
+    /// Returns a renderer that fills these outline paths.
+    #[doc(hidden)]
+    pub fn build<'b, Glyphs>(
+        self,
+        glyphs: Glyphs,
+        prep_cache: GlyphPrepCacheMut<'b>,
+        atlas_cacher: AtlasCacher<'b>,
+    ) -> PathGlyphRunRenderer<'b, Glyphs>
+    where
+        Glyphs: Iterator<Item = PathGlyph> + Clone,
+    {
+        PathGlyphRunRenderer {
+            prepared_run: prepare_path_glyph_run(self),
+            glyph_iterator: glyphs,
+            outline_cache: prep_cache.outline_cache,
+            atlas_cacher,
+        }
+    }
+}
+
+/// Renders a run of bare outline paths, using the atlas cache when possible.
+#[derive(Debug)]
+pub struct PathGlyphRunRenderer<'b, Glyphs: Iterator<Item = PathGlyph> + Clone> {
+    prepared_run: PreparedPathGlyphRun,
+    outline_cache: &'b mut OutlineCache,
+    glyph_iterator: Glyphs,
+    atlas_cacher: AtlasCacher<'b>,
+}
+
+impl<Glyphs: Iterator<Item = PathGlyph> + Clone> PathGlyphRunRenderer<'_, Glyphs> {
+    /// Fill the glyphs using the current configuration.
+    pub fn fill_glyphs(
+        &mut self,
+        renderer: &mut impl GlyphRenderer,
+    ) -> Result<(), GlyphRenderError> {
+        let PreparedPathGlyphRun {
+            font_info,
+            draw_props,
+            scene_paint_transform,
+        } = self.prepared_run;
+        let mut outline_cache_session =
+            OutlineCacheSession::new(self.outline_cache, VarLookupKey::new(&[]));
+        let outline_cache_enabled = self
+            .atlas_cacher
+            .config()
+            .is_some_and(|config| draw_props.font_size <= config.max_cached_font_size)
+            && matches!(renderer.current_paint(), PaintType::Solid(_));
+        let scale_props =
+            GlyphScaleProperties::new(draw_props.font_size, font_info.upem, false, Style::Fill);
+
+        for path_glyph in self.glyph_iterator.clone() {
+            let glyph = Glyph {
+                id: path_glyph.id,
+                x: path_glyph.x,
+                y: path_glyph.y,
+            };
+            let outline_transform = calculate_outline_transform(glyph, draw_props, None);
+            let outline_draw_transform = outline_transform.pre_scale(scale_props.draw_scale);
+            let outline_cache_key = outline_cache_enabled.then(|| {
+                let fractional_x = outline_transform.translation().x.fract() as f32;
+                GlyphCacheKey::new(
+                    font_info.id,
+                    font_info.index,
+                    glyph.id,
+                    draw_props.font_size,
+                    false,
+                    fractional_x,
+                    BLACK,
+                    BLACK_PACKED,
+                    FontEmbolden::default(),
+                    &[],
+                )
+            });
+            if let Some(ref key) = outline_cache_key
+                && let Some(cached_slot) = self.atlas_cacher.get(key)
+            {
+                render_cached_glyph(
+                    renderer,
+                    cached_slot,
+                    outline_transform,
+                    CachedGlyphType::Outline,
+                );
+                continue;
+            }
+
+            let (path, bbox) = {
+                let cached = outline_cache_session.get_or_insert_path(
+                    glyph.id,
+                    font_info,
+                    scale_props.cache_size,
+                    &path_glyph.path,
+                );
+                (Arc::clone(cached.path), cached.bbox)
+            };
+            let glyph_type = GlyphType::Outline(GlyphOutline {
+                path,
+                bbox,
+                scale: scale_props.draw_scale,
+            });
+            let relative_paint_transform = outline_draw_transform.inverse() * scene_paint_transform;
+            let prepared_glyph = PreparedGlyph {
+                glyph_type,
+                outline_transform,
+                relative_paint_transform,
+                cache_key: outline_cache_key,
+            };
+            fill_glyph(
+                renderer,
+                prepared_glyph,
+                &mut self.atlas_cacher,
+                &mut outline_cache_session,
+            );
+        }
+        Ok(())
+    }
+}
+
+fn prepare_path_glyph_run(run: PathGlyphRun) -> PreparedPathGlyphRun {
+    let full_transform = run.transform;
+    let [_, _, _, t_d, t_e, t_f] = full_transform.as_coeffs();
+    let units_per_em = if run.units_per_em.is_finite() && run.units_per_em > 0.0 {
+        run.units_per_em
+    } else {
+        1000.0
+    };
+    let (effective_transform, draw_font_size) =
+        if full_transform.is_positive_uniform_scale_without_skew() {
+            (
+                Affine::new([1., 0., 0., 1., t_e, t_f]),
+                units_per_em * t_d as f32,
+            )
+        } else {
+            (full_transform, units_per_em)
+        };
+    PreparedPathGlyphRun {
+        font_info: FontInfo {
+            id: run.source_id,
+            index: PATH_FONT_INDEX,
+            upem: units_per_em,
+        },
+        draw_props: DrawProps {
+            positioning_transform: run.transform.with_translation(Vec2::ZERO),
+            effective_transform,
+            font_size: draw_font_size,
+        },
+        scene_paint_transform: run.scene_paint_transform,
+    }
+}
+
 /// Insert a range into a sorted list, merging with any overlapping ranges.
 fn insert_and_merge_range(ranges: &mut Vec<(f64, f64)>, start: f64, end: f64) {
     // Search backwards from the end to find insertion point. Since glyphs come in visual (left-to-right) order, new
@@ -2116,6 +2369,48 @@ impl<'a> OutlineCacheSession<'a> {
             }
         }
     }
+
+    pub(crate) fn get_or_insert_path(
+        &mut self,
+        glyph_id: u32,
+        font_info: FontInfo,
+        size: f32,
+        path: &Arc<BezPath>,
+    ) -> CachedOutline<'_> {
+        let embolden = FontEmbolden::default();
+        let key = OutlineKey {
+            glyph_id,
+            font_id: font_info.id,
+            font_index: font_info.index,
+            size_bits: size.to_bits(),
+            embolden_x_bits: f32_bits(embolden.amount.xx),
+            embolden_y_bits: f32_bits(embolden.amount.yy),
+            embolden_join_bits: join_bits(embolden.join),
+            embolden_miter_limit_bits: f32_bits(embolden.miter_limit),
+            embolden_tolerance_bits: f32_bits(embolden.tolerance),
+            hint: false,
+        };
+
+        match self.map.entry(key) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().serial = self.serial;
+                let entry = entry.into_mut();
+                CachedOutline {
+                    path: &entry.path,
+                    bbox: entry.bbox,
+                }
+            }
+            Entry::Vacant(entry) => {
+                let bbox = path.bounding_box();
+                let entry = entry.insert(OutlineEntry::new(Arc::clone(path), bbox, self.serial));
+                *self.cached_count += 1;
+                CachedOutline {
+                    path: &entry.path,
+                    bbox: entry.bbox,
+                }
+            }
+        }
+    }
 }
 
 /// Key for variable font caches.
@@ -2500,6 +2795,92 @@ mod tests {
         assert_eq!(resources.glyph_atlas.len(), 0);
         assert_eq!(resources.glyph_atlas.cache_hits(), 0);
         assert_eq!(resources.glyph_atlas.cache_misses(), 0);
+    }
+
+    fn test_path_glyph_path() -> Arc<BezPath> {
+        let mut path = BezPath::new();
+        path.move_to((100.0, 0.0));
+        path.line_to((600.0, 0.0));
+        path.line_to((600.0, 700.0));
+        path.line_to((100.0, 700.0));
+        path.close_path();
+        Arc::new(path)
+    }
+
+    fn draw_test_path_glyph(
+        path: Arc<BezPath>,
+        transform: Affine,
+        atlas_cache_enabled: bool,
+        resources: &mut TestResources,
+    ) {
+        let atlas_cacher = if atlas_cache_enabled {
+            AtlasCacher::Enabled(&mut resources.glyph_atlas, &mut resources.image_cache)
+        } else {
+            AtlasCacher::Disabled
+        };
+        let mut run = PathGlyphRun {
+            source_id: 0xfeed,
+            units_per_em: 1000.0,
+            transform,
+            scene_paint_transform: transform,
+        }
+        .build(
+            core::iter::once(PathGlyph {
+                id: 7,
+                x: 0.0,
+                y: 0.0,
+                path,
+            }),
+            resources.prep_cache.as_mut(),
+            atlas_cacher,
+        );
+        assert_eq!(run.fill_glyphs(&mut resources.renderer), Ok(()));
+    }
+
+    #[test]
+    fn path_glyph_is_cached_when_atlas_cache_is_enabled() {
+        let path = test_path_glyph_path();
+        let mut resources = TestResources::default();
+        let transform = Affine::translate((0.0, 20.0)) * Affine::scale(0.02);
+
+        draw_test_path_glyph(Arc::clone(&path), transform, true, &mut resources);
+
+        assert_eq!(resources.glyph_atlas.len(), 1);
+        assert_eq!(resources.glyph_atlas.cache_hits(), 0);
+        assert!(resources.glyph_atlas.cache_misses() > 0);
+
+        draw_test_path_glyph(Arc::clone(&path), transform, true, &mut resources);
+
+        assert_eq!(resources.glyph_atlas.len(), 1);
+        assert_eq!(resources.glyph_atlas.cache_hits(), 1);
+    }
+
+    #[test]
+    fn path_glyph_is_not_cached_when_atlas_cache_is_disabled() {
+        let path = test_path_glyph_path();
+        let mut resources = TestResources::default();
+        let transform = Affine::translate((0.0, 20.0)) * Affine::scale(0.02);
+
+        draw_test_path_glyph(Arc::clone(&path), transform, false, &mut resources);
+        draw_test_path_glyph(Arc::clone(&path), transform, false, &mut resources);
+
+        assert_eq!(resources.glyph_atlas.len(), 0);
+        assert_eq!(resources.glyph_atlas.cache_hits(), 0);
+    }
+
+    #[test]
+    fn path_glyph_with_non_uniform_transform_is_not_cached() {
+        let path = test_path_glyph_path();
+        let mut resources = TestResources::default();
+
+        draw_test_path_glyph(
+            path,
+            Affine::scale_non_uniform(2.0, 1.0),
+            true,
+            &mut resources,
+        );
+
+        assert_eq!(resources.glyph_atlas.len(), 0);
     }
 
     #[test]

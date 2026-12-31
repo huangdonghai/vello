@@ -17,7 +17,7 @@ use glifo::atlas::{PendingBitmapUpload, PendingClearRect};
 use glifo::renderer::replay_atlas_commands;
 use glifo::{
     AtlasCacher, AtlasSlot, DrawSink, GLYPH_PADDING, Glyph, GlyphAtlas, GlyphCacheConfig,
-    GlyphRunBackend, ImageCache,
+    GlyphRunBackend, ImageCache, PathGlyph, PathGlyphRun,
 };
 use peniko::BlendMode;
 use peniko::color::palette::css::BLACK;
@@ -309,8 +309,48 @@ impl<'a> GlyphRunBackend<'a> for GpuGlyphRunBackend<'a> {
     }
 }
 
+impl glifo::PathGlyphBackend for GpuGlyphRunBackend<'_> {
+    fn atlas_cache(mut self, enabled: bool) -> Self {
+        self.atlas_cache_enabled = enabled;
+        self
+    }
+
+    fn fill_path_glyphs<Glyphs>(
+        self,
+        run: PathGlyphRun,
+        glyphs: Glyphs,
+    ) -> Result<(), glifo::GlyphRenderError>
+    where
+        Glyphs: Iterator<Item = PathGlyph> + Clone,
+    {
+        let atlas_cacher = if self.atlas_cache_enabled {
+            self.resources.ensure_glyph_resources();
+            let glyph_resources = self
+                .resources
+                .glyph_resources
+                .as_mut()
+                .expect("glyph atlas resources must exist after initialization");
+            AtlasCacher::Enabled(
+                &mut glyph_resources.glyph_atlas,
+                &mut self.resources.image_cache,
+            )
+        } else {
+            AtlasCacher::Disabled
+        };
+        let mut glyph_run = run.build(
+            glyphs,
+            self.resources.glyph_prep_cache.as_mut(),
+            atlas_cacher,
+        );
+        glyph_run.fill_glyphs(self.scene)
+    }
+}
+
 /// A glyph run builder.
 pub type GlyphRunBuilder<'a> = glifo::GlyphRunBuilder<'a, GpuGlyphRunBackend<'a>>;
+
+/// A builder for drawing glyphs from bare outline paths.
+pub type PathGlyphRunBuilder<'a> = glifo::PathGlyphRunBuilder<GpuGlyphRunBackend<'a>>;
 
 impl glifo::GlyphRenderer for Scene {
     type SavedState = vello_common::render_state::RenderState;
